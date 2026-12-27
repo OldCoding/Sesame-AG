@@ -6,7 +6,7 @@ on:
     branches: [ main, master, dev ]
   workflow_dispatch:
   schedule:
-    - cron: '0 0 * * *' # 每天北京时间早上8点自动检测更新
+    - cron: '0 22 * * *' # 每天UTC 20:00（北京次日4:00）触发，构建前对齐到北京8:00+随机0-120分钟窗口
 
 env:
   CI: "true"
@@ -94,10 +94,13 @@ jobs:
         if: steps.check_update.outputs.has_update == 'true'
         run: git push origin dev
 
+      # 自定义改动统一在 customizations/apply.sh 中维护
+
   # 任务2：构建APK、签名、发布Release、清理旧版本
   build-and-sign:
     runs-on: ubuntu-latest
     needs: sync-upstream
+    timeout-minutes: 540
     permissions:
       contents: write
     outputs:
@@ -156,6 +159,9 @@ jobs:
       - name: 赋予Gradle执行权限
         run: chmod +x gradlew
 
+      - name: 应用自定义改动
+        run: bash customizations/apply.sh
+
       - name: 执行Release构建
         run: ./gradlew --no-daemon --stacktrace assembleRelease
 
@@ -163,8 +169,14 @@ jobs:
         run: |
           rm -rf "${STAGING_DIR}" "${ASSET_DIR}"
           mkdir -p "${STAGING_DIR}"
-          mapfile -t apks < <(find "${RELEASE_DIR}" -maxdepth 1 -type f -name "*.apk" | sort)
+          mapfile -t apks < <(find "${RELEASE_DIR}" -maxdepth 1 -type f -name "*arm64-v8a*.apk" | sort)
+          if [ ${#apks[@]} -eq 0 ]; then
+            echo "❌ 未找到 arm64-v8a 架构的 APK，构建产物如下："
+            find "${RELEASE_DIR}" -maxdepth 1 -type f -name "*.apk" | sed 's/^/   /'
+            exit 1
+          fi
           for apk in "${apks[@]}"; do
+            echo "保留: $(basename "$apk")"
             cp "${apk}" "${STAGING_DIR}/"
           done
 
@@ -191,20 +203,28 @@ jobs:
         id: prepare_assets
         run: |
           mkdir -p "${ASSET_DIR}"
+
+          # 先算出版本号/提交哈希/日期，用于重命名 APK
+          VERSION=$(sed -n 's/^appVersion=//p' gradle.properties | head -n1 | tr -d '\r')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          DATE=$(date '+%Y%m%d')
+
           IFS=':' read -r -a files <<< "${{ steps.sign_apks.outputs.signedFiles }}"
           for file in "${files[@]}"; do
-            cp "${file}" "${ASSET_DIR}/"
+            BASE=$(basename "${file}")
+            # 从原文件名提取架构，如 app-arm64-v8a-release-signed.apk -> arm64-v8a
+            ARCH=$(echo "${BASE}" | sed -E 's/.*-(arm64-v8a|armeabi-v7a|x86_64|x86|universal)-.*/\1/')
+            if [ "${ARCH}" == "${BASE}" ]; then ARCH="unknown"; fi
+            NEW_NAME="Sesame-AG-v${VERSION}-${DATE}-${SHORT_SHA}-${ARCH}.apk"
+            echo "重命名: ${BASE} -> ${NEW_NAME}"
+            cp "${file}" "${ASSET_DIR}/${NEW_NAME}"
             (
               cd "${ASSET_DIR}"
-              sha256sum "$(basename "${file}")" > "CHECKSUMS-$(basename "${file}").sha256"
+              sha256sum "${NEW_NAME}" > "CHECKSUMS-${NEW_NAME}.sha256"
             )
           done
 
-          VERSION=$(sed -n 's/^appVersion=//p' gradle.properties | head -n1 | tr -d '\r')
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
-
-          SHORT_SHA=$(git rev-parse --short HEAD)
-          DATE=$(date '+%Y%m%d')
           echo "tag_name=v${VERSION}-${DATE}-${SHORT_SHA}" >> $GITHUB_OUTPUT
 
           echo "build_time=$(date '+%Y-%m-%d %H:%M:%S')" >> $GITHUB_OUTPUT
@@ -279,13 +299,9 @@ jobs:
           ## 📱 下载说明
           | 架构版本 | 适用设备 |
           |--------|----------|
-          | `universal` | ✅ 推荐所有用户使用，兼容全部安卓设备 |
-          | `arm64-v8a` | 64位ARM架构，绝大多数新款安卓手机 |
-          | `armeabi-v7a` | 32位ARM架构，老旧安卓设备 |
-          | `x86_64` | 64位x86架构，部分安卓模拟器 |
-          | `x86` | 32位x86架构，极少老旧模拟器 |
+          | `arm64-v8a` | ✅ 仅提供 64 位 ARM 架构版本，适用于绝大多数新款安卓手机 |
 
-          > 安装完成后，请在LSPosed框架中激活模块并重启设备生效。
+          本版本仅发布 arm64-v8a APK。安装完成后，请在LSPosed框架中激活模块并重启设备生效。
           BODY_EOF
 
           echo "✅ Release说明文件已生成"
@@ -305,11 +321,11 @@ jobs:
             ${{ env.ASSET_DIR }}/*.sha256
           body_path: release-body.md
 
-      - name: 清理旧版本（保留最近10个）
+      - name: 清理旧版本（保留最近3个）
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          KEEP_LATEST: 10
+          KEEP_LATEST: 3
         run: |
           releases=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
             "https://api.github.com/repos/$REPO/releases?per_page=100" | \
@@ -418,6 +434,8 @@ jobs:
           echo "✅ 邮件内容已生成"
 
       - name: 发送构建结果邮件
+        id: send_email
+        continue-on-error: true
         uses: dawidd6/action-send-mail@v6
         with:
           server_address: smtp.qq.com
@@ -429,15 +447,9 @@ jobs:
           subject: ${{ steps.gen_email.outputs.subject }}
           body: file://email-body.txt
 
-  # 任务4：构建失败摘要补充
-  notify-failure:
-    runs-on: ubuntu-latest
-    needs: [ sync-upstream, build-and-sign ]
-    if: ${{ failure() }}
-    steps:
-      - name: 输出失败提示
+      - name: 邮件发送失败提示（不影响构建结论）
+        if: steps.send_email.outcome == 'failure'
         run: |
-          echo "## ❌ 构建执行失败" >> $GITHUB_STEP_SUMMARY
+          echo "## ⚠️ 邮件通知未发出（构建本身已成功）" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "请点击左侧失败的任务步骤，查看红色报错的详细日志信息。" >> $GITHUB_STEP_SUMMARY
-          echo "若为网络/临时环境问题，可点击右上角「Re-run all jobs」重试。" >> $GITHUB_STEP_SUMMARY
+          echo "SMTP 登录失败，请检查 \`secrets.EMAIL_PASSWORD\`（QQ邮箱 SMTP 授权码）是否失效，或是否触发发送频率限制。" >> $GITHUB_STEP_SUMMARY
